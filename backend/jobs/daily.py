@@ -259,7 +259,14 @@ if __name__ == "__main__":
     if args.refresh:
         from app.ingest import nba_client
 
-        tipoffs = nba_client.espn_tipoffs(today_et())
+        try:
+            tipoffs = nba_client.espn_tipoffs(today_et())
+        except Exception as e:
+            # ESPN occasionally answers with an empty body for a minute or two. Nothing on this tick can run
+            # without the schedule, and the next tick is 15 minutes away, so skip quietly instead of crashing
+            # the deployment (which Railway reports as a crashed service).
+            log.warning("ESPN scoreboard unavailable (%s); skipping this refresh tick", e)
+            sys.exit(0)
         try:
             started_ids = _game_ids(today_et(), _started(tipoffs))
         except Exception:
