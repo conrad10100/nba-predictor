@@ -85,9 +85,17 @@ def run(refresh_only: bool = False, started: set[str] = frozenset(), settle: set
         except Exception:
             log.exception("shadow test: weekly comparison failed")
 
-    n_inj, unmatched = load_injuries(today)
-    log.info("injuries: %d stored, %d unmatched %s", n_inj, len(unmatched), unmatched[:10])
-    log.info("game lines: %d stored", load_game_lines([today, today + timedelta(days=1)]))
+    # ESPN sometimes answers with an empty body. Neither feed is worth losing the day's predictions over: the slate falls
+    # back to the most recent injury report (INJURY_LOOKBACK_DAYS) and to whatever game lines are already stored.
+    try:
+        n_inj, unmatched = load_injuries(today)
+        log.info("injuries: %d stored, %d unmatched %s", n_inj, len(unmatched), unmatched[:10])
+    except Exception:
+        log.exception("injuries: ESPN feed failed, predicting with the most recent stored report")
+    try:
+        log.info("game lines: %d stored", load_game_lines([today, today + timedelta(days=1)]))
+    except Exception:
+        log.exception("game lines: ESPN scoreboard failed, keeping the stored lines")
     # Today's lines before tip-off; on the morning run also yesterday's closing lines and any season dates still missing.
     # Props only feed the Performance page, so a failure here shouldn't stop the retrain and today's predictions.
     pregame_games: set[str] = set()
