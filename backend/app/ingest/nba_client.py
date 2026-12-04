@@ -18,6 +18,26 @@ ESPN_SCOREBOARD_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/
 ESPN_TO_NBA_ABBR = {"GS": "GSW", "NY": "NYK", "NO": "NOP", "SA": "SAS", "UTAH": "UTA", "WSH": "WAS"}
 
 
+class EspnEmptyResponse(RuntimeError):
+    pass
+
+
+def _check_espn(resp, *args, **kwargs):
+    """ESPN's CDN sometimes answers 200 with an empty or non-JSON body instead of an error. Say what came back, so the
+    log shows the status code rather than a bare JSONDecodeError."""
+    ctype = resp.headers.get("Content-Type", "")
+    if resp.ok and (not resp.content or "json" not in ctype):
+        raise EspnEmptyResponse(f"ESPN {resp.status_code} {ctype or 'no content-type'}, {len(resp.content)} bytes "
+                                f"from {resp.url}: {resp.text[:120]!r}")
+
+
+# A browser-like User-Agent: ESPN's CDN treats the default python-requests one as a bot and can serve it empty bodies.
+_espn = requests.Session()
+_espn.headers.update({"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                                    "Chrome/131.0 Safari/537.36", "Accept": "application/json"})
+_espn.hooks["response"].append(_check_espn)
+
+
 def _call(fn, retries: int = 4):
     global _last_call
     for attempt in range(retries):
@@ -51,7 +71,7 @@ def player_index(season: str) -> pd.DataFrame:
 
 def espn_injuries() -> list[dict]:
     """Flat list of {name, team, status, detail, date} from ESPN's public injury feed."""
-    data = _call(lambda: requests.get(ESPN_INJURIES_URL, timeout=30).json())
+    data = _call(lambda: _espn.get(ESPN_INJURIES_URL, timeout=30).json())
     out = []
     for team in data.get("injuries", []):
         for inj in team.get("injuries", []):
@@ -66,7 +86,7 @@ def espn_injuries() -> list[dict]:
 
 def espn_game_lines(on: date) -> list[dict]:
     """Spread and total for each game on a date that still has odds posted: [{home, away, home_spread, total, provider}]."""
-    data = _call(lambda: requests.get(ESPN_SCOREBOARD_URL, params={"dates": on.strftime("%Y%m%d")}, timeout=30).json())
+    data = _call(lambda: _espn.get(ESPN_SCOREBOARD_URL, params={"dates": on.strftime("%Y%m%d")}, timeout=30).json())
     out = []
     for event in data.get("events", []):
         comp = event["competitions"][0]
@@ -86,7 +106,7 @@ def espn_tipoffs(on: date) -> list[dict]:
     """Each game on a date with its scheduled tip-off: [{home, away, state, completed, start}]. `start` is a
     timezone-aware UTC datetime, `state` ESPN's pre / in / post, `completed` True once the game is over (a postponed
     game is "post" but not completed)."""
-    data = _call(lambda: requests.get(ESPN_SCOREBOARD_URL, params={"dates": on.strftime("%Y%m%d")}, timeout=30).json())
+    data = _call(lambda: _espn.get(ESPN_SCOREBOARD_URL, params={"dates": on.strftime("%Y%m%d")}, timeout=30).json())
     out = []
     for event in data.get("events", []):
         comp = event["competitions"][0]
@@ -110,7 +130,7 @@ def espn_box_scores(on: date, matchups: set[tuple[str, str]] | None = None) -> l
     [{home, away, periods, players: [{name, team, min, pts, fgm, fga, ...}]}] with NBA team abbreviations.
     `matchups`: only these (home, away) games, so the other games' box scores aren't downloaded.
     """
-    board = _call(lambda: requests.get(ESPN_SCOREBOARD_URL, params={"dates": on.strftime("%Y%m%d")}, timeout=30).json())
+    board = _call(lambda: _espn.get(ESPN_SCOREBOARD_URL, params={"dates": on.strftime("%Y%m%d")}, timeout=30).json())
     out = []
     for event in board.get("events", []):
         status = event["status"]
@@ -120,7 +140,7 @@ def espn_box_scores(on: date, matchups: set[tuple[str, str]] | None = None) -> l
         side = {t["homeAway"]: ESPN_TO_NBA_ABBR.get(t["team"]["abbreviation"], t["team"]["abbreviation"]) for t in comp["competitors"]}
         if matchups is not None and (side["home"], side["away"]) not in matchups:
             continue
-        summary = _call(lambda: requests.get(ESPN_SUMMARY_URL, params={"event": event["id"]}, timeout=30).json())
+        summary = _call(lambda: _espn.get(ESPN_SUMMARY_URL, params={"event": event["id"]}, timeout=30).json())
         players = []
         for team in summary.get("boxscore", {}).get("players", []):
             abbr = ESPN_TO_NBA_ABBR.get(team["team"]["abbreviation"], team["team"]["abbreviation"])
@@ -206,7 +226,7 @@ def espn_player_props(on: date) -> list[dict]:
     [{home, away, state, espn_team_ids, espn_athlete_id, target, line, open_line, updated}]. `state` is the game's
     ESPN state (pre / in / post). Once a game is over ESPN keeps showing the last pre-game (closing) line.
     """
-    board = _call(lambda: requests.get(ESPN_SCOREBOARD_URL, params={"dates": on.strftime("%Y%m%d")}, timeout=30).json())
+    board = _call(lambda: _espn.get(ESPN_SCOREBOARD_URL, params={"dates": on.strftime("%Y%m%d")}, timeout=30).json())
     out = []
     for event in board.get("events", []):
         comp = event["competitions"][0]
@@ -249,7 +269,7 @@ def _prop_bets(event_id: str) -> list[dict]:
     url = f"{ESPN_CORE_URL}/events/{event_id}/competitions/{event_id}/odds/{DRAFTKINGS_PROVIDER_ID}/propBets"
     items, page = [], 1
     while True:
-        resp = _call(lambda: requests.get(url, params={"lang": "en", "region": "us", "limit": 1000, "page": page}, timeout=30))
+        resp = _call(lambda: _espn.get(url, params={"lang": "en", "region": "us", "limit": 1000, "page": page}, timeout=30))
         if resp.status_code == 404:  # no props posted for this game
             return items
         data = resp.json()
@@ -261,13 +281,13 @@ def _prop_bets(event_id: str) -> list[dict]:
 
 def espn_team_roster(espn_team_id: str) -> dict[int, str]:
     """{espn athlete id: display name} for a team's current roster."""
-    data = _call(lambda: requests.get(ESPN_ROSTER_URL.format(team_id=espn_team_id), timeout=30).json())
+    data = _call(lambda: _espn.get(ESPN_ROSTER_URL.format(team_id=espn_team_id), timeout=30).json())
     return {int(a["id"]): a["displayName"] for a in data.get("athletes", [])}
 
 
 def espn_athlete_name(espn_athlete_id: int) -> str | None:
     """Look up one athlete, e.g. a player traded since the game (no longer on that team's roster)."""
-    resp = _call(lambda: requests.get(f"{ESPN_CORE_URL}/athletes/{espn_athlete_id}", params={"lang": "en", "region": "us"}, timeout=30))
+    resp = _call(lambda: _espn.get(f"{ESPN_CORE_URL}/athletes/{espn_athlete_id}", params={"lang": "en", "region": "us"}, timeout=30))
     return resp.json().get("displayName") if resp.ok else None
 
 
