@@ -44,9 +44,12 @@ above the line, under when below; it wins when the player finishes on that side,
 
 `python -m jobs.daily --refresh` is the injury update: re-pulls the injury report and DraftKings lines and
 re-predicts (no retrain). With `--before-tip 30` it only does so when a game tips off within 30 minutes (per ESPN's
-scoreboard) and otherwise exits in a few seconds, so running it every 15 minutes gives each game a final pick taken
-15 to 30 minutes before its own tip-off: a 7:30 game uses the injury report as of about 7:15, a 10:30 game as of
-about 10:15. Games that already started are never re-frozen.
+scoreboard), so running it every 15 minutes gives each game a final pick taken 15 to 30 minutes before its own
+tip-off: a 7:30 game uses the injury report as of about 7:15, a 10:30 game as of about 10:15. Games that already
+started are never re-frozen. Every other tick (while games are left to tip) is an early update: it pulls the injury
+report, game lines and DraftKings props, re-predicts only if an injury status changed, and rebuilds the provisional
+top 5, so picks appear within 15 minutes of DraftKings posting lines instead of 30 minutes before the first tip.
+The morning run retries ESPN feeds that fail (after 1, 2 and 4 minutes).
 
 On the **After injuries** page a night's top 5 is settled game by game. A game's last refresh (the one within 15
 minutes of its tip-off, or tip-off itself if that refresh didn't run) locks its picks that are in the top 5 at that
@@ -120,7 +123,7 @@ Production runs entirely in the cloud; nothing depends on a laptop being on.
 |---|---|---|---|
 | api | `/backend` | `uvicorn app.main:app --host 0.0.0.0 --port $PORT` | always on, healthcheck `/api/health` |
 | daily | `/backend` | `python -m jobs.daily` | `0 10 * * *` (10:00 UTC, about 5–6am ET) |
-| refresh | `/backend` | `python -m jobs.daily --refresh --before-tip 30` | `*/15 15-23,0-5 * * *` (every 15 minutes, 10am–1am ET in winter; skips quickly when no game is about to tip) |
+| refresh | `/backend` | `python -m jobs.daily --refresh --before-tip 30` | `*/15 11-23,0-5 * * *` (every 15 minutes, 6am–1am ET in winter; an early update when no game is about to tip) |
 | web | `/web` | `npm run start` | always on |
 
 Variables: backend services get `DATABASE_URL` and `CURRENT_SEASON`; api also gets `CORS_ORIGINS` (the web URL);

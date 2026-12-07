@@ -3,8 +3,11 @@
 python -m jobs.daily            full run: ingest -> actuals -> evaluate yesterday -> self-tune + retrain -> predict today
 python -m jobs.daily --refresh  injury update: refresh injuries + lines and re-predict today (no retrain)
 python -m jobs.daily --refresh --before-tip 30
-                                the same, but only if a game tips off within 30 minutes (else exit right away), so a
+                                the same, but the full refresh only if a game tips off within 30 minutes, so a
                                 frequent cron gives every game a final pick taken shortly before its own tip-off.
+                                Ticks with no game about to tip run an early update instead: pull the injury report,
+                                game lines and DraftKings props, re-predict only if the injury report changed, and
+                                rebuild the provisional top 5, so picks show as soon as DraftKings posts lines.
                                 Every --refresh tick also loads box scores for today's games that have finished
                                 (ESPN), so their picks are graded the same evening instead of the next morning.
 """
@@ -12,6 +15,7 @@ python -m jobs.daily --refresh --before-tip 30
 import argparse
 import logging
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, select, text
@@ -28,11 +32,11 @@ from app.ingest import defense
 from app.init_db import init_db
 from app.ml import top5
 from app.ml.evaluate import evaluate_pending, update_bias_corrections
-from app.ml.predict import predict_slate
+from app.ml.predict import injury_report, predict_slate
 from app.ml.shadow import weekly_decision
 from app.ml.snapshots import snapshot_pregame
 from app.ml.train import train_all
-from app.models import Game
+from app.models import Game, Prediction
 
 log = logging.getLogger("daily")
 
@@ -87,24 +91,9 @@ def run(refresh_only: bool = False, started: set[str] = frozenset(), settle: set
 
     # ESPN sometimes answers with an empty body. Neither feed is worth losing the day's predictions over: the slate falls
     # back to the most recent injury report (INJURY_LOOKBACK_DAYS) and to whatever game lines are already stored.
-    try:
-        n_inj, unmatched = load_injuries(today)
-        log.info("injuries: %d stored, %d unmatched %s", n_inj, len(unmatched), unmatched[:10])
-    except Exception:
-        log.exception("injuries: ESPN feed failed, predicting with the most recent stored report")
-    try:
-        log.info("game lines: %d stored", load_game_lines([today, today + timedelta(days=1)]))
-    except Exception:
-        log.exception("game lines: ESPN scoreboard failed, keeping the stored lines")
-    # Today's lines before tip-off; on the morning run also yesterday's closing lines and any season dates still missing.
-    # Props only feed the Performance page, so a failure here shouldn't stop the retrain and today's predictions.
-    pregame_games: set[str] = set()
-    try:
-        prop_dates = [today] if refresh_only else sorted({today - timedelta(days=1), today, *dates_missing_props(CURRENT_SEASON, today)})
-        n_props, unmatched_props, pregame_games = load_player_props(prop_dates)
-        log.info("player props: %d stored for %d dates, %d unmatched %s", n_props, len(prop_dates), len(unmatched_props), unmatched_props[:10])
-    except Exception:
-        log.exception("player props: failed, continuing without them")
+    # Props only feed the picks, so a failure there shouldn't stop the retrain and today's predictions either. The
+    # morning run retries the ESPN feeds for a few minutes (it failed outright on Dec 5-7); a refresh can't wait.
+    pregame_games = _load_espn_feeds(today, refresh_only, retry_waits=() if refresh_only else ESPN_MORNING_RETRY_S)
 
     fr = load_frames()  # the whole box-score history: read it once per run (Supabase egress), not per step
     if not refresh_only and ingest_ok:  # no new box scores means nothing new to learn from
@@ -132,6 +121,93 @@ def run(refresh_only: bool = False, started: set[str] = frozenset(), settle: set
     except Exception:
         log.exception("top 5 settle / log: failed")
     return ingest_ok
+
+
+ESPN_MORNING_RETRY_S = (60, 120, 240)  # the morning run's waits before trying failed ESPN feeds again (~7 min at most)
+
+
+def _load_espn_feeds(today, refresh_only: bool, retry_waits=()) -> set[str]:
+    """Today's injury report, game lines and DraftKings props from ESPN. Each feed that fails is tried again after each
+    of `retry_waits` seconds; one that still fails is logged and skipped. Returns the ids of games with props that
+    hadn't started."""
+    # Today's lines before tip-off; on the morning run also yesterday's closing lines and any season dates still missing.
+    prop_dates = [today] if refresh_only else sorted({today - timedelta(days=1), today, *dates_missing_props(CURRENT_SEASON, today)})
+    pregame_games: set[str] = set()
+
+    def injuries():
+        n_inj, unmatched = load_injuries(today)
+        log.info("injuries: %d stored, %d unmatched %s", n_inj, len(unmatched), unmatched[:10])
+
+    def lines():
+        log.info("game lines: %d stored", load_game_lines([today, today + timedelta(days=1)]))
+
+    def props():
+        n_props, unmatched_props, pre = load_player_props(prop_dates)
+        pregame_games.update(pre)
+        log.info("player props: %d stored for %d dates, %d unmatched %s", n_props, len(prop_dates), len(unmatched_props), unmatched_props[:10])
+
+    feeds = {"injuries": (injuries, "ESPN feed failed, predicting with the most recent stored report"),
+             "game lines": (lines, "ESPN scoreboard failed, keeping the stored lines"),
+             "player props": (props, "failed, continuing without them")}
+    todo = list(feeds)
+    for attempt, wait in enumerate((0, *retry_waits)):
+        if wait:
+            log.info("ESPN: %s failed, trying again in %d s", ", ".join(todo), wait)
+            time.sleep(wait)
+        last = attempt == len(retry_waits)
+        failed = []
+        for name in todo:
+            fn, why = feeds[name]
+            try:
+                fn()
+            except Exception as e:
+                failed.append(name)
+                if last:
+                    log.exception("%s: %s", name, why)
+                else:
+                    log.warning("%s: ESPN failed (%s)", name, e)
+        if not failed:
+            break
+        todo = failed
+    return pregame_games
+
+
+def _injury_statuses(today) -> dict[int, str]:
+    return {pid: inj["status"] for pid, inj in injury_report(today).items()}
+
+
+def _has_predictions(today, started: set[str]) -> bool:
+    with engine.connect() as conn:
+        q = select(func.count()).select_from(Prediction).where(Prediction.game_date == today)
+        if started:
+            q = q.where(Prediction.game_id.not_in(started))
+        return bool(conn.execute(q).scalar())
+
+
+def early_update(today, started: set[str] = frozenset()) -> None:
+    """A refresh tick with no game about to tip: show picks and injury news as early as they're posted, without the
+    cost of a full refresh every 15 minutes. Pulls the injury report, game lines and DraftKings props; re-predicts only
+    if the injury report changed (or today has no predictions yet), since reading the box-score history is the
+    expensive part (Supabase egress); then re-freezes the picks of games not started or settled and logs the
+    provisional top 5. Nothing is locked here: games settle at their last refresh before tip-off as before."""
+    init_db()
+    before = _injury_statuses(today)
+    pregame_games = _load_espn_feeds(today, refresh_only=True)
+    after = _injury_statuses(today)
+    changed = {pid for pid in before.keys() | after.keys() if before.get(pid) != after.get(pid)}
+    if changed or not _has_predictions(today, started):
+        why = f"{len(changed)} injury statuses changed" if changed else "no predictions stored yet"
+        slate = predict_slate(load_frames(), today, persist=True, started=started)
+        log.info("early update: re-predicted %d players (%s)", len(slate["predictions"]), why)
+    else:
+        log.info("early update: injury report unchanged, keeping the stored predictions")
+    try:
+        frozen = pregame_games - top5.settled_games(today)
+        n = snapshot_pregame(frozen, ("final",))
+        log.info("early update: %d picks frozen for %d games with lines; top 5 log: %d picks on the board",
+                 n, len(frozen), top5.record_seen(today))
+    except Exception:
+        log.exception("early update: pick snapshots / top 5 log failed")
 
 
 def _ingest(today) -> bool:
@@ -284,7 +360,11 @@ if __name__ == "__main__":
     if args.before_tip is not None:
         soon = _tipping_soon(tipoffs, timedelta(minutes=args.before_tip))
         if not soon:
-            log.info("no game tips off in the next %d minutes; nothing to refresh", args.before_tip)
+            if not any(g["state"] == "pre" for g in tipoffs):
+                log.info("no games left to tip off today; nothing to refresh")
+                sys.exit(0)
+            log.info("no game tips off in the next %d minutes; early update of injuries and lines", args.before_tip)
+            early_update(today_et(), started_ids)
             sys.exit(0)
         log.info("tipping off soon: %s", ", ".join(f"{g['away']}@{g['home']} {g['start']:%H:%M}Z" for g in soon))
         try:
