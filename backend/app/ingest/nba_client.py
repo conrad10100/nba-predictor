@@ -1,5 +1,6 @@
 """Thin wrapper over nba_api + ESPN with rate limiting and retries."""
 
+import logging
 import re
 import time
 import unicodedata
@@ -8,6 +9,8 @@ from datetime import date, datetime
 import pandas as pd
 import requests
 from nba_api.stats.endpoints import leaguegamelog, playerindex, scheduleleaguev2
+
+log = logging.getLogger(__name__)
 
 REQUEST_GAP_S = 1.0
 _last_call = 0.0
@@ -23,19 +26,66 @@ class EspnEmptyResponse(RuntimeError):
 
 
 def _check_espn(resp, *args, **kwargs):
-    """ESPN's CDN sometimes answers 200 with an empty or non-JSON body instead of an error. Say what came back, so the
-    log shows the status code rather than a bare JSONDecodeError."""
+    """ESPN's CDN sometimes answers 200 with an empty or non-JSON body, or refuses with a 403/5xx page, instead of data.
+    Say what came back, so the log shows the status code rather than a bare JSONDecodeError. A 404 passes through:
+    the props feed answers 404 for a game with no props posted."""
     ctype = resp.headers.get("Content-Type", "")
-    if resp.ok and (not resp.content or "json" not in ctype):
+    if resp.status_code == 404:
+        return
+    if not resp.ok or not resp.content or "json" not in ctype:
         raise EspnEmptyResponse(f"ESPN {resp.status_code} {ctype or 'no content-type'}, {len(resp.content)} bytes "
                                 f"from {resp.url}: {resp.text[:120]!r}")
 
 
+def _session(headers: dict | None = None) -> requests.Session:
+    s = requests.Session()
+    if headers:
+        s.headers.update(headers)
+    s.hooks["response"].append(_check_espn)
+    return s
+
+
 # A browser-like User-Agent: ESPN's CDN treats the default python-requests one as a bot and can serve it empty bodies.
-_espn = requests.Session()
-_espn.headers.update({"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-                                    "Chrome/131.0 Safari/537.36", "Accept": "application/json"})
-_espn.hooks["response"].append(_check_espn)
+_BROWSER = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 "
+                          "Safari/537.36", "Accept": "application/json"}
+# site.web.api.espn.com serves the same site API from a different edge.
+_ALT_HOSTS = {"site.api.espn.com": "site.web.api.espn.com"}
+
+
+class _Espn:
+    """ESPN GETs that fall back to other ways of asking when the CDN refuses one: the browser User-Agent first, then
+    requests' default one, then the same path on the alternate host. On Dec 7-8 every request from Railway with the
+    browser User-Agent came back unusable for a whole day, so one refused variant shouldn't stop the pipeline."""
+
+    def __init__(self):
+        self.variants = [("browser UA", _session(_BROWSER), False), ("default UA", _session(), False),
+                         ("alternate host", _session(_BROWSER), True)]
+        self.preferred = 0  # the variant that last worked goes first
+
+    def get(self, url: str, **kwargs) -> requests.Response:
+        order = [self.preferred] + [i for i in range(len(self.variants)) if i != self.preferred]
+        errors = []
+        for i in order:
+            name, session, alt = self.variants[i]
+            target = url
+            if alt:
+                host = next((h for h in _ALT_HOSTS if f"//{h}/" in url), None)
+                if host is None:
+                    continue
+                target = url.replace(f"//{host}/", f"//{_ALT_HOSTS[host]}/", 1)
+            try:
+                resp = session.get(target, **kwargs)
+            except (EspnEmptyResponse, requests.RequestException) as e:
+                errors.append(f"{name}: {e}")
+                continue
+            if errors:
+                log.warning("ESPN: %s worked after %s", name, "; ".join(errors))
+            self.preferred = i
+            return resp
+        raise EspnEmptyResponse(" | ".join(errors))
+
+
+_espn = _Espn()
 
 
 def _call(fn, retries: int = 4):
