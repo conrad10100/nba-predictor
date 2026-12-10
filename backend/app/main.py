@@ -283,7 +283,8 @@ def evaluation_export():
 
 # ---------------------------------------------------------------- performance vs. DraftKings lines
 
-EDGE_BUCKETS = [(0, 1, "Under 1"), (1, 2, "1 to 2"), (2, 3, "2 to 3"), (3, float("inf"), "3 or more")]
+# |prediction - line|, in the stat's own units. Most assist and rebound edges are under 2, so the low end is split finer.
+EDGE_BUCKETS = [(0, 0.5, "Under 0.5"), (0.5, 1, "0.5 to 1"), (1, 2, "1 to 2"), (2, 3, "2 to 3"), (3, float("inf"), "3 or more")]
 Z80 = 1.2816  # p10..p90 is an 80% range: +/- 1.2816 standard deviations
 DEFAULT_ODDS = -110  # when a line was stored without prices
 TOP_N = 5
@@ -692,8 +693,7 @@ def _performance(kind: str, phase: str, fp: tuple | None = None) -> dict:
     df = views[kind]
     decided = df[df["result"].isin(DECIDED)]
 
-    abs_edge = decided["edge"].abs()
-    by_edge = [{"label": label, "min": lo, **_record(decided[(abs_edge >= lo) & (abs_edge < hi)])} for lo, hi, label in EDGE_BUCKETS]
+    by_edge = _by_edge(decided)
     prob = decided["prob"]
     by_confidence = [{"label": label, **_record(decided[(prob >= lo) & (prob < hi)])}
                      for lo, hi, label in [(0, 0.55, "Under 55%"), (0.55, 0.6, "55–60%"), (0.6, 0.65, "60–65%"), (0.65, 0.7, "65–70%"),
@@ -791,6 +791,17 @@ def _strategy(df: pd.DataFrame, flag: str, rank: str) -> dict:
     picked["rank"] = picked[rank]
     return {"totals": _record(picked), "running": _running(picked, by_stat=False),
             "picks": _json_rows(picked.sort_values(["date", "rank"], ascending=[False, True]))}
+
+
+def _by_edge(decided: pd.DataFrame) -> list[dict]:
+    """Record for each edge bucket (how far the prediction was from the line), for all props and for each stat."""
+    abs_edge = decided["edge"].abs()
+    out = []
+    for lo, hi, label in EDGE_BUCKETS:
+        g = decided[(abs_edge >= lo) & (abs_edge < hi)]
+        out.append({"label": label, "min": lo,
+                    "stats": {stat: _record(g if stat == "all" else g[g["stat"] == stat]) for stat in ("all", *STAT_TARGETS)}})
+    return out
 
 
 def _record_simple(g: pd.DataFrame) -> dict:

@@ -141,6 +141,7 @@ export function PerformanceView() {
                 </div>
               </section>
               <WinRateChart rows={perf.running} />
+              <EdgeTable rows={perf.by_edge} />
               <BucketTable
                 title="By model confidence"
                 note="does a more confident pick win more often?"
@@ -477,6 +478,48 @@ function RunningTally({ rows, title }: { rows: RunningRow[]; title: string }) {
           </tbody>
         </table>
       </div>
+    </section>
+  );
+}
+
+/** Hit rate by how far the prediction was from the line, per stat: do bigger edges win more often? */
+function EdgeTable({ rows }: { rows: Performance["by_edge"] }) {
+  return (
+    <section className="overflow-x-auto rounded-lg border border-border bg-surface">
+      <div className="border-b border-border px-4 py-2.5 text-sm">
+        <span className="font-medium">Hit rate by edge</span>
+        <span className="ml-2 text-text-2">
+          edge = distance between prediction and line, in the stat&apos;s units · green clears the {(BREAK_EVEN * 100).toFixed(1)}% break-even at -110
+        </span>
+      </div>
+      <table className="w-full min-w-[560px] text-sm">
+        <thead className="text-left text-xs text-text-2">
+          <tr className="border-b border-border">
+            <th className="px-4 py-2 font-medium">Edge</th>
+            {STATS.map((s) => <th key={s} className="px-3 py-2 text-right font-medium last:pr-4">{STAT_NAME[s]}</th>)}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((b) => (
+            <tr key={b.label} className="border-b border-border/60 last:border-0">
+              <td className="px-4 py-1.5">{b.label}</td>
+              {STATS.map((s) => {
+                const r = b.stats[s];
+                return (
+                  <td key={s} className="num px-3 py-1.5 text-right last:pr-4">
+                    {r && r.picks ? (
+                      <>
+                        <WinPct value={r.win_pct} />
+                        <span className="ml-1.5 text-xs text-text-2">{recordText(r)}</span>
+                      </>
+                    ) : "–"}
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </section>
   );
 }
