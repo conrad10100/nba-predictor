@@ -165,7 +165,8 @@ export type Performance = {
   no_pick: number;
   void: number;
   running: RunningRow[];
-  by_edge: ({ label: string; min: number } & Record_)[];
+  /** Record per edge bucket (|prediction - line|), for all props and each stat. */
+  by_edge: { label: string; min: number; stats: Partial<Record<StatKey, Record_>> }[];
   by_confidence: ({ label: string } & Record_)[];
   top5: Record<Top5Method, Top5Strategy>;
   top_performers: TopPerformer[];
