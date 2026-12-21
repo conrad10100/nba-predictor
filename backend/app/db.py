@@ -1,6 +1,7 @@
 from collections.abc import Iterable
 
-from sqlalchemy import create_engine
+from sqlalchemy import JSON, cast, create_engine, or_
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
@@ -15,9 +16,24 @@ class Base(DeclarativeBase):
     pass
 
 
+def _changed(table, excluded, cols: list[str], postgres: bool):
+    """True where an incoming row differs from the stored one in any of `cols` (NULL-safe). JSON has no equality
+    operator in Postgres, so it is compared as JSONB."""
+    def pair(c):
+        a, b = table.c[c], excluded[c]
+        if postgres and isinstance(table.c[c].type, JSON):
+            a, b = cast(a, JSONB), cast(b, JSONB)
+        return a.is_distinct_from(b)
+    return or_(*[pair(c) for c in cols])
+
+
 def upsert(table, rows: Iterable[dict], update: bool = True) -> int:
     """Insert rows, updating non-key columns on primary-key conflict (or leaving existing rows alone with
-    update=False). Works on SQLite and Postgres."""
+    update=False). Works on SQLite and Postgres.
+
+    A conflicting row is only rewritten when a value actually changed. The refresh job re-stores the same injuries,
+    props, snapshots and predictions every tick, and in Postgres each no-op update still writes a new row version,
+    WAL and index entries: most of the database's disk writes."""
     rows = list(rows)
     if not rows:
         return 0
@@ -29,6 +45,10 @@ def upsert(table, rows: Iterable[dict], update: bool = True) -> int:
             batch = rows[i : i + chunk]
             stmt = insert(table).values(batch)
             update_cols = {c: stmt.excluded[c] for c in batch[0] if c not in keys}
-            stmt = stmt.on_conflict_do_update(index_elements=keys, set_=update_cols) if update and update_cols else stmt.on_conflict_do_nothing()
+            if update and update_cols:
+                where = _changed(table, stmt.excluded, list(update_cols), engine.dialect.name == "postgresql")
+                stmt = stmt.on_conflict_do_update(index_elements=keys, set_=update_cols, where=where)
+            else:
+                stmt = stmt.on_conflict_do_nothing()
             conn.execute(stmt)
     return len(rows)
