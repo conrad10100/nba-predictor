@@ -15,7 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, func, select, true
+from sqlalchemy import and_, func, select, text, true
 from sqlalchemy.orm import aliased
 
 from app.clock import today_et
@@ -51,23 +51,70 @@ _slate_cache: dict[tuple, dict] = {}
 _lock = Lock()
 
 
+HISTORY_TABLES = (Game, PlayerGameStat, TeamGameStat, Player, GameLine, DefenderRating)
+
+
 def _history_fingerprint() -> tuple:
-    """One small round trip that changes whenever a job writes anything load_frames reads: box scores, games
-    finishing or being scheduled, roster moves, game lines, defender ratings."""
-    cols = [
-        select(func.count()).select_from(Game).scalar_subquery(),
-        select(func.count()).select_from(Game).where(Game.status == "final").scalar_subquery(),
-        select(func.count()).select_from(PlayerGameStat).scalar_subquery(),
-        select(func.count()).select_from(TeamGameStat).scalar_subquery(),
-        select(func.count()).select_from(Player).scalar_subquery(),
-        select(func.sum(Player.team_id)).scalar_subquery(),
-        select(func.count()).select_from(GameLine).scalar_subquery(),
-        select(func.sum(GameLine.home_spread)).scalar_subquery(),
-        select(func.sum(GameLine.total)).scalar_subquery(),
-        select(func.count()).select_from(DefenderRating).scalar_subquery(),
+    """Changes whenever a job writes anything load_frames reads: box scores, games finishing or being scheduled,
+    roster moves, game lines, defender ratings."""
+    return _gated("history", HISTORY_TABLES, _read_history_fingerprint)
+
+
+def _read_history_fingerprint(s) -> tuple:
+    """One round trip, each table scanned once."""
+    parts = [
+        select(func.count(), func.count().filter(Game.status == "final")).select_from(Game),
+        select(func.count()).select_from(PlayerGameStat),
+        select(func.count()).select_from(TeamGameStat),
+        select(func.count(), func.sum(Player.team_id)).select_from(Player),
+        select(func.count(), func.sum(GameLine.home_spread), func.sum(GameLine.total)).select_from(GameLine),
+        select(func.count()).select_from(DefenderRating),
     ]
+    return _one_row(s, parts)
+
+
+def _one_row(s, parts: list) -> tuple:
+    """Run single-row aggregate selects as one query (a cross join of their one-row results), so each table is read
+    once rather than once per aggregate as separate scalar subqueries would."""
+    subs = [p.subquery() for p in parts]
+    joined = subs[0]
+    for sub in subs[1:]:
+        joined = joined.join(sub, true())
+    return tuple(s.execute(select(*[c for sub in subs for c in sub.c]).select_from(joined)).one())
+
+
+# The fingerprints above and below each read whole tables (predictions alone is ~16 MB), and the Performance refresh
+# loop asks for one every minute, all day. On the free compute that re-reading is what drained the Disk IO budget.
+# So first ask Postgres how many rows each table has had inserted, updated or deleted: those counters live in the
+# statistics views, cost nothing to read, and only move when something writes. The full fingerprint is only re-read
+# after they move. (A write's counters can lag its commit by a few seconds; the next check catches it.)
+_gate_state: dict[str, tuple] = {}
+_gate_lock = Lock()
+
+
+def _write_counters(s, tables) -> tuple | None:
+    if s.bind.dialect.name != "postgresql":
+        return None  # SQLite (tests, local dev): no counters, always read the fingerprint
+    names = [t.__table__.name for t in tables]
+    rows = s.execute(text(
+        "select n.name, s.n_tup_ins, s.n_tup_upd, s.n_tup_del from unnest(cast(:names as text[])) n(name)"
+        " left join pg_stat_user_tables s on s.relid = to_regclass(n.name) order by n.name"
+    ), {"names": names}).all()
+    return tuple(tuple(r) for r in rows)
+
+
+def _gated(name: str, tables, read) -> tuple:
+    """read(session), reused until one of `tables` has been written to."""
     with SessionLocal() as s:
-        return tuple(s.execute(select(*cols)).one())
+        counters = _write_counters(s, tables)
+        with _gate_lock:
+            hit = _gate_state.get(name)
+        if counters is not None and hit and hit[0] == counters:
+            return hit[1]
+        value = read(s)
+    with _gate_lock:
+        _gate_state[name] = (counters, value)
+    return value
 
 
 def frames() -> Frames:
@@ -441,33 +488,35 @@ def _fingerprint() -> tuple:
         return st["current"]
 
 
+FINGERPRINT_TABLES = (Prediction, PlayerProp, PickSnapshot, Game, LockedGame, Top5Lock, Top5Seen)
+
+
 def _read_fingerprint() -> tuple:
-    """One round trip whose result changes whenever a job adds or re-predicts predictions, fills actuals, finishes
-    games, or stores lines / pick snapshots. Counts and value sums rather than timestamps, because the jobs upsert and
-    an upsert doesn't touch updated_at.
+    """Changes whenever a job adds or re-predicts predictions, fills actuals, finishes games, or stores lines / pick
+    snapshots. Counts and value sums rather than timestamps, because the jobs upsert and an upsert doesn't touch
+    updated_at.
 
     Returns (live part, backtest part): data that only live views read goes in the live part, the backtest
     predictions in the backtest part, so caches of backtest rows survive the evening's live writes."""
-    def pred(kind):
-        w = _kind_filter(kind)
-        return [select(f).where(w).scalar_subquery() for f in
-                (func.count(), func.sum(Prediction.predicted), func.sum(Prediction.actual))]
+    return _gated("data", FINGERPRINT_TABLES, _read_data_fingerprint)
 
+
+def _read_data_fingerprint(s) -> tuple:
+    """One round trip, each table scanned once."""
+    bt = _is_backtest()
+    pred = lambda w: [func.count().filter(w), func.sum(Prediction.predicted).filter(w), func.sum(Prediction.actual).filter(w)]
     parts = [
-    ], [
-        func.count(), func.sum(PlayerProp.line), func.sum(PlayerProp.over_odds), func.sum(PlayerProp.under_odds),
-    ], [
-        func.count(), func.sum(PickSnapshot.line), func.sum(PickSnapshot.predicted),
+        select(*pred(~bt), *pred(bt)).select_from(Prediction),
+        select(func.count(), func.sum(PlayerProp.line), func.sum(PlayerProp.over_odds), func.sum(PlayerProp.under_odds)).select_from(PlayerProp),
+        select(func.count(), func.sum(PickSnapshot.line), func.sum(PickSnapshot.predicted)).select_from(PickSnapshot),
+        select(func.count()).select_from(Game).where(Game.status == "final"),
+        select(func.count()).select_from(LockedGame),  # top 5 settled
+        select(func.count()).select_from(Top5Lock),
+        select(func.count(), func.max(Top5Seen.last_seen_at)).select_from(Top5Seen),  # top 5 log
     ]
-    sources = (Prediction, PlayerProp, PickSnapshot)
-    cols = pred("live") + [select(c).select_from(src).scalar_subquery() for src, cs in zip(sources, parts) for c in cs]
-    cols.append(select(func.count()).select_from(Game).where(Game.status == "final").scalar_subquery())
-    cols += [select(func.count()).select_from(t).scalar_subquery() for t in (LockedGame, Top5Lock)]  # top 5 settled
-    cols += [select(f).select_from(Top5Seen).scalar_subquery() for f in (func.count(), func.max(Top5Seen.last_seen_at))]  # top 5 log
-    cols += pred("backtest")
-    with SessionLocal() as s:
-        row = tuple(s.execute(select(*cols)).one())
-    return row[:-3], row[-3:]
+    row = _one_row(s, parts)
+    live, backtest = row[:3], row[3:6]
+    return live + row[6:], backtest
 
 
 def _cached(key: tuple, compute, fp: tuple | None = None, part: int | None = None):
