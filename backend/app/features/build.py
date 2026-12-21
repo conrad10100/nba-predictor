@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 from sqlalchemy import select, text
 
-from app.db import engine, upsert
+from app.db import engine, fetch_blob, upsert
 from app.features.defenders import DEFENDER_FEATURES, RATING_COLS, empty_ratings, merge_defender_features
 from app.models import DefenderRating, Game, GameLine, HistoryCache, Player, PlayerGameStat, Team, TeamGameStat
 
@@ -151,7 +151,7 @@ def _box_history() -> tuple[pd.DataFrame, pd.DataFrame]:
         fp = _box_fingerprint(conn)
         if not fp:
             return _read_box(conn)
-        cached = conn.execute(select(HistoryCache.data).where(HistoryCache.name == BOX_CACHE, HistoryCache.fingerprint == fp)).scalar()
+        cached = fetch_blob(conn, HistoryCache.data, HistoryCache.name == BOX_CACHE, HistoryCache.fingerprint == fp)
         if cached is not None:
             try:
                 f = unpack_frames(cached)
