@@ -298,7 +298,7 @@ class ShadowModel(Base):
     version: Mapped[str] = mapped_column(String(32))
     params: Mapped[dict] = mapped_column(JSON)
     trained_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
-    artifact: Mapped[bytes] = mapped_column(LargeBinary)
+    artifact: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)  # read with db.fetch_blob
 
 
 class ShadowPrediction(Base):

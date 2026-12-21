@@ -4,7 +4,7 @@ from functools import lru_cache
 import joblib
 from sqlalchemy import select
 
-from app.db import SessionLocal
+from app.db import SessionLocal, fetch_blob
 from app.models import ModelConfig, ModelRun
 
 
@@ -34,7 +34,7 @@ def _load_bytes(artifact: bytes) -> dict:
 @lru_cache(maxsize=8)
 def _load(version: str, target: str) -> dict:
     with SessionLocal() as s:
-        artifact = s.scalar(select(ModelRun.artifact).where(ModelRun.version == version, ModelRun.target == target))
+        artifact = fetch_blob(s.connection(), ModelRun.artifact, ModelRun.version == version, ModelRun.target == target)
     return joblib.load(io.BytesIO(artifact))
 
 

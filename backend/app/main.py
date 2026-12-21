@@ -15,7 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, func, select, text, true
+from sqlalchemy import BigInteger, and_, cast, func, select, text, true
 from sqlalchemy.orm import aliased
 
 from app.clock import today_et
@@ -356,9 +356,10 @@ RAW_COLUMNS = ["date", "game_id", "player_id", "player", "team_id", "team", "hom
                "open_line", "over_odds", "under_odds", "predicted", "p10", "p90", "actual", "model_version"]
 
 
-def _load(source, phase: str | None = None, on: date | None = None, kind: str | None = None) -> pd.DataFrame:
-    """Prediction + line rows. `source` is PlayerProp (the current/closing lines with the stored predictions) or
-    PickSnapshot (both frozen before tip-off, for one `phase`)."""
+def _load(source, phase: str | None = None, on: date | None = None, kind: str | None = None,
+          dates: list[date] | None = None) -> pd.DataFrame:
+    """Prediction + line rows, for one date (`on`), some dates (`dates`) or all of them. `source` is PlayerProp (the
+    current/closing lines with the stored predictions) or PickSnapshot (both frozen before tip-off, for one `phase`)."""
     team, home, away = aliased(Team), aliased(Team), aliased(Team)
     keys = and_(source.player_id == Prediction.player_id, source.game_id == Prediction.game_id, source.target == Prediction.target)
     vals = Prediction if source is PlayerProp else source  # snapshots carry their own frozen prediction
@@ -377,10 +378,14 @@ def _load(source, phase: str | None = None, on: date | None = None, kind: str | 
         q = q.where(source.phase == phase)
     if on is not None:
         q = q.where(Prediction.game_date == on)
+    if dates is not None:
+        q = q.where(Prediction.game_date.in_(dates))
     if kind is not None:
         q = q.where(_kind_filter(kind, vals.model_version))
     with SessionLocal() as s:
-        return pd.DataFrame(s.execute(q).all(), columns=RAW_COLUMNS)
+        df = pd.DataFrame(s.execute(q).all(), columns=RAW_COLUMNS)
+    # A column that's empty for every row read (tonight's results, say) would otherwise come back as objects.
+    return df.astype({c: float for c in ("line", "open_line", "over_odds", "under_odds", "predicted", "p10", "p90", "actual")})
 
 
 def _grade(df: pd.DataFrame) -> pd.DataFrame:
@@ -446,8 +451,9 @@ def _rank(df: pd.DataFrame, locks: top5.Locks | None = None) -> pd.DataFrame:
 # recomputed only when it changes (or after DATA_TTL_S, as a backstop for writes the fingerprint can't see).
 # Every rebuild re-reads those tables from Supabase, and that egress is what the free plan limits, so the backstop is
 # long and live and backtest rows are cached separately: backtest rows never change once written, so a new live
-# prediction or line doesn't re-download the ~10k backtest predictions.
-DATA_TTL_S = 6 * 3600
+# prediction or line doesn't re-download the ~10k backtest predictions. Live rows are cached per game date (see
+# _live_by_date), so a refresh that touches tonight's games only re-downloads tonight's rows, not the whole season's.
+DATA_TTL_S = 24 * 3600
 LIVE, BACKTEST = 0, 1  # parts of _fingerprint()
 KINDS = ("live", "backtest")
 _data_cache: dict[tuple, tuple[float, tuple, object]] = {}
@@ -535,16 +541,76 @@ def _cached(key: tuple, compute, fp: tuple | None = None, part: int | None = Non
         return value
 
 
+def _live_marks() -> dict[date, tuple]:
+    """A small per-date fingerprint of everything the live views read: a date's rows are only downloaded again when its
+    mark changes. The sums run in the database, so this sends one short row per date.
+
+    The roster checksum is part of every mark because a pick shows the player's current team: a trade reloads all dates."""
+    live = ~_is_backtest()
+    pred = (select(Prediction.game_date.label("d"), func.count(), func.sum(Prediction.predicted), func.sum(Prediction.p10),
+                   func.sum(Prediction.p90), func.count(Prediction.actual), func.sum(Prediction.actual))
+            .where(live).group_by(Prediction.game_date))
+    prop = (select(Game.date.label("d"), func.count(), func.sum(PlayerProp.line), func.sum(PlayerProp.open_line),
+                   func.sum(PlayerProp.over_odds), func.sum(PlayerProp.under_odds))
+            .join(Game, Game.id == PlayerProp.game_id).group_by(Game.date))
+    snap = (select(PickSnapshot.game_date.label("d"), PickSnapshot.phase, func.count(), func.sum(PickSnapshot.line),
+                   func.sum(PickSnapshot.open_line), func.sum(PickSnapshot.over_odds), func.sum(PickSnapshot.under_odds),
+                   func.sum(PickSnapshot.predicted), func.sum(PickSnapshot.p10), func.sum(PickSnapshot.p90))
+            .group_by(PickSnapshot.game_date, PickSnapshot.phase).order_by(PickSnapshot.game_date, PickSnapshot.phase))
+    final = select(Game.date.label("d"), func.count()).where(Game.status == "final").group_by(Game.date)
+    with SessionLocal() as s:
+        marks = {r[0]: [tuple(r[1:])] for r in s.execute(pred)}
+        if not marks:
+            return {}
+        since = min(marks)
+        box = (select(Game.date.label("d"), func.count(), func.sum(PlayerGameStat.pts), func.sum(PlayerGameStat.reb),
+                      func.sum(PlayerGameStat.ast))
+               .join(Game, Game.id == PlayerGameStat.game_id).group_by(Game.date))
+        for tag, q in (("prop", prop.where(Game.date >= since)), ("snap", snap), ("final", final.where(Game.date >= since)),
+                       ("box", box.where(Game.date >= since))):
+            for r in s.execute(q):
+                if r[0] in marks:
+                    marks[r[0]].append((tag, *r[1:]))
+        roster = tuple(s.execute(select(func.count(), func.sum(cast(Player.id, BigInteger) * func.coalesce(Player.team_id, 0)))
+                                 .select_from(Player)).one())
+    # Rounded: a float sum's last digits depend on the order the rows are read in.
+    tidy = lambda t: tuple(round(x, 3) if isinstance(x, float) else x for x in t)
+    return {d: (roster, *map(tidy, parts)) for d, parts in marks.items()}
+
+
+_live_rows: dict[str, dict[date, tuple[tuple, float, pd.DataFrame]]] = {}
+
+
+def _live_by_date(name: str, load, fp: tuple) -> pd.DataFrame:
+    """Live rows for every date, from memory where the date's mark is unchanged; load(dates) reads the rest. `load`
+    returns a frame with a "date" column. Called under _cached's per-key lock, so one load per name at a time."""
+    # Marks are read before the rows: a write in between makes the rows newer than their mark, so they're only read again.
+    marks = _cached(("live-marks",), _live_marks, fp, LIVE)
+    held, now = _live_rows.setdefault(name, {}), time.monotonic()
+    for d in set(held) - set(marks):
+        del held[d]
+    stale = sorted(d for d, mark in marks.items() if d not in held or held[d][0] != mark or now - held[d][1] >= DATA_TTL_S)
+    if stale:
+        df = load(stale)
+        by_date = dict(list(df.groupby(pd.to_datetime(df["date"]).dt.date))) if not df.empty else {}
+        for d in stale:
+            held[d] = (marks[d], now, by_date.get(d, df.iloc[0:0]))
+        log.info("%s: read %d rows for %d of %d dates", name, len(df), len(stale), len(marks))
+    parts = [held[d][2] for d in sorted(held)]
+    full = [p for p in parts if not p.empty] or parts[:1]
+    return pd.concat(full, ignore_index=True) if full else load([])
+
+
 def _picks(fp: tuple | None = None) -> pd.DataFrame:
     fp = _fingerprint() if fp is None else fp
-    parts = [_cached(("picks", kind), lambda k=kind: _compute_picks(k), fp, part) for part, kind in enumerate(KINDS)]
+    parts = [_cached(("picks", kind), lambda k=kind: _compute_picks(k, fp), fp, part) for part, kind in enumerate(KINDS)]
     parts = [p for p in parts if not p.empty]
     if not parts:
         return pd.DataFrame(columns=PICK_COLUMNS)
     return pd.concat(parts, ignore_index=True).sort_values(["date", "player", "stat"]).reset_index(drop=True)
 
 
-def _compute_picks(kind: str | None = None) -> pd.DataFrame:
+def _compute_picks(kind: str, fp: tuple) -> pd.DataFrame:
     """Every prediction that has a DraftKings line, graded against the stored (latest / closing) line.
 
     - Pick: "over" when the prediction is above the line, "under" when below (no pick when exactly on it).
@@ -555,11 +621,15 @@ def _compute_picks(kind: str | None = None) -> pd.DataFrame:
     - Units: 1 unit risked per pick at the DraftKings price for that side. EV: the model's expected units per pick,
       prob x payout - P(loss). Market prob: the book's no-vig chance for the same side.
     """
-    df = _grade(_load(PlayerProp, kind=kind))
+    rows = (_load(PlayerProp, kind=kind) if kind == "backtest" else
+            _live_by_date("picks", lambda dates: _load(PlayerProp, kind="live", dates=dates), fp))
+    if rows.empty:
+        return pd.DataFrame(columns=PICK_COLUMNS)
+    df = _grade(rows)
     for col in ("top5", "top5_gap", "locked", "locked_gap"):
         df[col] = False
     df["confidence_rank"] = df["gap_rank"] = np.nan
-    return df[PICK_COLUMNS].sort_values(["date", "player", "stat"]).reset_index(drop=True) if not df.empty else pd.DataFrame(columns=PICK_COLUMNS)
+    return df[PICK_COLUMNS].sort_values(["date", "player", "stat"]).reset_index(drop=True)
 
 
 PHASES = ("morning", "final")
@@ -570,7 +640,7 @@ WARM_PHASES = ("final",)
 def _snapshots(phase: str, fp: tuple) -> pd.DataFrame:
     """Graded pre-tip-off snapshots for one phase (live only), shared by every view that needs them."""
     def compute():
-        snap = _load(PickSnapshot, phase, kind="live")
+        snap = _live_by_date(f"snapshots-{phase}", lambda dates: _load(PickSnapshot, phase, kind="live", dates=dates), fp)
         return _grade(snap) if not snap.empty else snap
     return _cached(("snapshots", phase), compute, fp, LIVE)
 
@@ -643,26 +713,40 @@ def _running(g: pd.DataFrame, by_stat: bool) -> list[dict]:
 def _top_inputs(kind: str, fp: tuple | None = None) -> tuple[pd.DataFrame, pd.DataFrame] | None:
     """The predictions (with the model's rank each night) and box scores _top_performers needs for one kind. Read once
     per data change and shared by both phases, since this reads every prediction of that kind."""
+    fp = _fingerprint() if fp is None else fp
     part = BACKTEST if kind == "backtest" else LIVE
-    return _cached(("top-inputs", kind), lambda: _load_top_inputs(kind), fp, part)
+    return _cached(("top-inputs", kind), lambda: _load_top_inputs(kind, fp), fp, part)
 
 
-def _load_top_inputs(kind: str) -> tuple[pd.DataFrame, pd.DataFrame] | None:
+def _load_top_inputs(kind: str, fp: tuple) -> tuple[pd.DataFrame, pd.DataFrame] | None:
+    if kind == "backtest":
+        preds = _load_ranked(kind)
+        box = _load_box(sorted(set(preds["date"])))
+    else:
+        preds = _live_by_date("ranked", lambda dates: _load_ranked(kind, dates), fp)
+        box = _live_by_date("box", _load_box, fp)
+    if preds.empty:
+        return None
+    preds["model_rank"] = preds.groupby(["date", "stat"])["predicted"].rank(ascending=False, method="min").astype(int)
+    return preds, box
+
+
+def _load_ranked(kind: str, dates: list[date] | None = None) -> pd.DataFrame:
+    q = select(Prediction.game_date, Prediction.player_id, Prediction.game_id, Prediction.target, Prediction.predicted).where(_kind_filter(kind))
+    if dates is not None:
+        q = q.where(Prediction.game_date.in_(dates))
     with SessionLocal() as s:
-        preds = pd.DataFrame(s.execute(select(Prediction.game_date, Prediction.player_id, Prediction.game_id, Prediction.target,
-                                              Prediction.predicted).where(_kind_filter(kind))).all(),
-                             columns=["date", "player_id", "game_id", "stat", "predicted"])
-        dates = sorted(set(preds["date"]))
-        if not dates:
-            return None
-        box = pd.DataFrame(s.execute(
+        return pd.DataFrame(s.execute(q).all(), columns=["date", "player_id", "game_id", "stat", "predicted"])
+
+
+def _load_box(dates: list[date]) -> pd.DataFrame:
+    with SessionLocal() as s:
+        return pd.DataFrame(s.execute(
             select(Game.date, PlayerGameStat.player_id, PlayerGameStat.game_id, Player.name, Team.abbr, PlayerGameStat.pts, PlayerGameStat.reb,
                    PlayerGameStat.ast)
             .join(Game, Game.id == PlayerGameStat.game_id).join(Player, Player.id == PlayerGameStat.player_id, isouter=True)
             .join(Team, Team.id == PlayerGameStat.team_id, isouter=True).where(Game.date.in_(dates))
         ).all(), columns=["date", "player_id", "game_id", "player", "team", "pts", "reb", "ast"])
-    preds["model_rank"] = preds.groupby(["date", "stat"])["predicted"].rank(ascending=False, method="min").astype(int)
-    return preds, box
 
 
 def _top_performers(kind: str, picks: pd.DataFrame, fp: tuple | None = None) -> list[dict]:

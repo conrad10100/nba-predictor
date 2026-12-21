@@ -46,7 +46,7 @@ def test_picks_concatenates_kinds(monkeypatch):
     monkeypatch.setattr(m, "_fingerprint", lambda: (("l",), ("b",)))
     rows = {k: pd.DataFrame([{c: None for c in m.PICK_COLUMNS} | {"date": d, "player": "A", "stat": "pts", "kind": k}])
             for k, d in (("live", "2026-11-19"), ("backtest", "2025-03-01"))}
-    monkeypatch.setattr(m, "_compute_picks", lambda kind: rows[kind])
+    monkeypatch.setattr(m, "_compute_picks", lambda kind, fp: rows[kind])
     for kind in m.KINDS:
         m._data_cache.pop(("picks", kind), None)
     df = m._picks()

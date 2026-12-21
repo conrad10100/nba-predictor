@@ -1,6 +1,6 @@
 from collections.abc import Iterable
 
-from sqlalchemy import JSON, cast, create_engine, or_
+from sqlalchemy import JSON, cast, create_engine, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -52,3 +52,16 @@ def upsert(table, rows: Iterable[dict], update: bool = True) -> int:
                 stmt = stmt.on_conflict_do_nothing()
             conn.execute(stmt)
     return len(rows)
+
+
+def fetch_blob(conn, column, *where) -> bytes | None:
+    """One LargeBinary value (a model, the packed history). psycopg asks for results as text by default, and Postgres
+    writes bytea as hex in text: two bytes on the wire for every byte stored. Asking for it in binary halves the
+    download, and these blobs are most of what the jobs read (Supabase egress)."""
+    q = select(column).where(*where)
+    if conn.dialect.name != "postgresql":
+        return conn.execute(q).scalar()
+    compiled = q.compile(dialect=conn.dialect)
+    with conn.connection.driver_connection.cursor(binary=True) as cur:
+        row = cur.execute(str(compiled), compiled.params).fetchone()
+    return bytes(row[0]) if row and row[0] is not None else None

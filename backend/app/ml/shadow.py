@@ -24,7 +24,7 @@ import pandas as pd
 from sqlalchemy import select
 
 from app.config import TARGETS
-from app.db import SessionLocal, engine, upsert
+from app.db import SessionLocal, engine, fetch_blob, upsert
 from app.ml import tuning
 from app.ml.registry import _load_bytes
 from app.models import ModelConfig, PlayerProp, Prediction, ShadowModel, ShadowPrediction, ShadowVerdict
@@ -44,7 +44,8 @@ def save_predictions(rows: pd.DataFrame, on: date, targets: list[str]) -> int:
                 cfg = s.get(ModelConfig, target)
                 if sm is None:
                     continue
-                version, params, artifact = sm.version, sm.params, sm.artifact
+                version, params = sm.version, sm.params
+                artifact = fetch_blob(s.connection(), ShadowModel.artifact, ShadowModel.target == target)
                 if cfg is not None and cfg.shadow_since is None:
                     cfg.shadow_since = on  # first shadow slate starts the week
                     s.commit()
