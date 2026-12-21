@@ -52,6 +52,9 @@ _BROWSER = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (K
 _ALT_HOSTS = {"site.api.espn.com": "site.web.api.espn.com"}
 
 
+CACHE_TTL_S = 300  # a run is a few minutes; never reuse a response across a longer gap
+
+
 class _Espn:
     """ESPN GETs that fall back to other ways of asking when the CDN refuses one: the browser User-Agent first, then
     requests' default one, then the same path on the alternate host. On Dec 7-8 every request from Railway with the
@@ -61,8 +64,20 @@ class _Espn:
         self.variants = [("browser UA", _session(_BROWSER), False), ("default UA", _session(), False),
                          ("alternate host", _session(_BROWSER), True)]
         self.preferred = 0  # the variant that last worked goes first
+        self.cache: dict[tuple, tuple[float, requests.Response]] = {}
 
     def get(self, url: str, **kwargs) -> requests.Response:
+        """A response this run already got for the same URL and parameters within CACHE_TTL_S is reused: one run
+        reads today's scoreboard for tip-off times, game lines and props, which is one request instead of three."""
+        key = (url, tuple(sorted((kwargs.get("params") or {}).items())))
+        hit = self.cache.get(key)
+        if hit and time.monotonic() - hit[0] < CACHE_TTL_S:
+            return hit[1]
+        resp = self._fetch(url, **kwargs)
+        self.cache[key] = (time.monotonic(), resp)
+        return resp
+
+    def _fetch(self, url: str, **kwargs) -> requests.Response:
         order = [self.preferred] + [i for i in range(len(self.variants)) if i != self.preferred]
         errors = []
         for i in order:

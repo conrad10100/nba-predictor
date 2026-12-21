@@ -315,10 +315,10 @@ def _lock_started(today, started_ids: set[str]) -> None:
         log.exception("top 5 lock: failed, continuing")
 
 
-def _last_refresh(soon: list[dict], now: datetime | None = None) -> list[dict]:
-    """The games among `soon` whose next refresh would come after tip-off, so this one is their last."""
+def _last_refresh(soon: list[dict], now: datetime | None = None, every: timedelta = top5.LOCK_WITHIN) -> list[dict]:
+    """The games among `soon` whose next refresh (`every` from now) would come after tip-off, so this one is their last."""
     now = now or datetime.now(timezone.utc)
-    return [g for g in soon if g["start"] - now <= top5.LOCK_WITHIN]
+    return [g for g in soon if g["start"] - now <= every]
 
 
 def _missing_last_night(today) -> bool:
@@ -335,6 +335,9 @@ if __name__ == "__main__":
     parser.add_argument("--refresh", action="store_true", help="injury refresh + re-predict only")
     parser.add_argument("--before-tip", type=int, metavar="MINUTES",
                         help="with --refresh: only run if a game tips off within this many minutes")
+    parser.add_argument("--every", type=int, metavar="MINUTES", default=int(top5.LOCK_WITHIN.total_seconds() // 60),
+                        help="how often the refresh cron runs: a refresh this close to a game's tip-off is its last "
+                             "one, so it locks that game's top 5 (default %(default)s)")
     args = parser.parse_args()
     if args.before_tip is not None and not args.refresh:
         parser.error("--before-tip needs --refresh")
@@ -368,7 +371,7 @@ if __name__ == "__main__":
             sys.exit(0)
         log.info("tipping off soon: %s", ", ".join(f"{g['away']}@{g['home']} {g['start']:%H:%M}Z" for g in soon))
         try:
-            settle_ids = _game_ids(today_et(), _last_refresh(soon))
+            settle_ids = _game_ids(today_et(), _last_refresh(soon, every=timedelta(minutes=args.every)))
         except Exception:
             log.exception("matching games to settle failed; they'll settle at tip-off")
     if not run(args.refresh, started_ids, settle_ids):

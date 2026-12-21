@@ -75,3 +75,10 @@ def test_only_the_last_refresh_before_tip_settles_a_game():
             {"home": "B", "state": "pre", "start": now + timedelta(minutes=10)},  # next tick is after tip: settle now
             {"home": "C", "state": "pre", "start": now - timedelta(minutes=5)}]   # running late
     assert [g["home"] for g in daily._last_refresh(soon, now)] == ["B", "C"]
+
+
+def test_hourly_refresh_settles_every_game_it_refreshes():
+    now = datetime(2026, 11, 22, 23, 0, tzinfo=timezone.utc)
+    soon = [{"home": "A", "state": "pre", "start": now + timedelta(minutes=30)},  # no refresh at 23:15 or 23:45
+            {"home": "B", "state": "pre", "start": now + timedelta(minutes=60)}]
+    assert [g["home"] for g in daily._last_refresh(soon, now, every=timedelta(minutes=60))] == ["A", "B"]
